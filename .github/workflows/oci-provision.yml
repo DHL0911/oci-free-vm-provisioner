@@ -3,20 +3,6 @@ name: OCI Free VM Provisioner
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
-  workflow_dispatch:
-    inputs:
-      spec:
-        description: "Shape config to attempt"
-        type: choice
-        default: auto
-        options:
-          - auto
-          - 2c12g
-          - 1c6g
-      max_seconds:
-        description: "Max loop duration in seconds"
-        type: string
-        default: "810"
 
 concurrency:
   group: oci-free-vm-provision
@@ -28,6 +14,8 @@ permissions:
 
 jobs:
   provision:
+    # Re-runs retain the original event, so require the first attempt as well.
+    if: github.event_name == 'schedule' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -47,6 +35,6 @@ jobs:
           OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SPEC: ${{ inputs.spec || 'auto' }}
-          MAX_RUN_SECONDS: ${{ inputs.max_seconds || '810' }}
+          TARGET_SPEC: "auto"
+          MAX_RUN_SECONDS: "810"
         run: python provision_once.py

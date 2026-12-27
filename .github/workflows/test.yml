@@ -4,13 +4,13 @@ on:
   push:
     branches:
       - main
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   unittest:
+    if: github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
