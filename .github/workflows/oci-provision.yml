@@ -2,7 +2,7 @@ name: OCI Free VM Provisioner
 
 on:
   schedule:
-    - cron: "*/20 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       spec:
@@ -16,7 +16,7 @@ on:
       max_seconds:
         description: "Max loop duration in seconds"
         type: string
-        default: "720"
+        default: "810"
 
 concurrency:
   group: oci-free-vm-provision
@@ -29,7 +29,7 @@ permissions:
 jobs:
   provision:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,5 +48,5 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_SPEC: ${{ inputs.spec || 'auto' }}
-          MAX_RUN_SECONDS: ${{ inputs.max_seconds || '720' }}
+          MAX_RUN_SECONDS: ${{ inputs.max_seconds || '810' }}
         run: python provision_once.py
