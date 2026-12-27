@@ -124,6 +124,37 @@ class ProvisionOnceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(compute.launches, [])
 
+    def test_incomplete_availability_domains_hold_launch(self):
+        for names in ([], [None], ["AD-1", "  "], ["AD-2"]):
+            identity = FakeIdentity()
+            compute = FakeCompute(launch_results=[make_instance(p.TARGET_NAME)])
+            domains = [SimpleNamespace(name=name) for name in names]
+            with (
+                self.subTest(names=names),
+                patch.object(identity, "list_availability_domains", return_value=make_resp(domains)),
+                patch.object(p, "log") as log,
+                patch.object(p, "finalize_stop", return_value=0) as stop,
+            ):
+                self.assertEqual(self._run(identity, compute, FakeBlockStorage()), 0)
+                self.assertEqual(compute.launches, [])
+                stop.assert_not_called()
+                self.assertEqual(log.call_args.args[0]["phase"], "preflight_usage")
+
+    def test_boot_volume_in_second_ad_page_counts_toward_limit(self):
+        identity = FakeIdentity()
+        compute = FakeCompute(launch_results=[make_instance(p.TARGET_NAME)])
+        bs = FakeBlockStorage()
+        pages = [make_resp([SimpleNamespace(name="AD-2")], "next"), make_resp([SimpleNamespace(name="AD-1")])]
+        volume = SimpleNamespace(lifecycle_state="AVAILABLE", size_in_gbs=160)
+        with (
+            patch.object(identity, "list_availability_domains", side_effect=pages),
+            patch.object(bs, "list_boot_volumes", side_effect=[make_resp([]), make_resp([volume])]),
+            patch.object(p, "finalize_stop", return_value=0) as stop,
+        ):
+            self.assertEqual(self._run(identity, compute, bs), 0)
+        self.assertEqual(compute.launches, [])
+        self.assertEqual(stop.call_args.kwargs["event_payload"]["status"], "free_tier_limit_reached")
+
     def test_missing_instance_shape_or_volume_size_holds_launch_fail_closed(self):
         for label, compute, bs in (
             (
@@ -248,6 +279,40 @@ class ProvisionOnceTests(unittest.TestCase):
         dis.assert_called_once()
         slk.assert_called_once()
         self.assertIn("UNCONFIRMED_NETWORK", slk.call_args.args[1])
+
+    def test_missing_lifecycle_state_stops_and_warns_without_relaunch(self):
+        for value in (None, "", "   ", 123, "UNKNOWN_ENUM_VALUE"):
+            compute = FakeCompute(
+                launch_results=[make_instance(p.TARGET_NAME, state="PROVISIONING")],
+                get_results=[make_instance(p.TARGET_NAME, state=value)],
+            )
+            with (
+                self.subTest(state=value),
+                patch.object(p.time, "monotonic", side_effect=[0, 0, 1, 181]),
+                patch.object(p.time, "sleep"),
+                patch.object(p, "disable_self_workflow", return_value="disabled") as disable,
+                patch.object(p, "notify_slack", return_value="accepted") as notify,
+            ):
+                code = self._run(FakeIdentity(), compute, FakeBlockStorage(), max_run_seconds=810)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(compute.launches), 1)
+                disable.assert_called_once()
+                notify.assert_called_once()
+                self.assertIn("UNCONFIRMED_STATE", notify.call_args.args[1])
+
+    def test_missing_lifecycle_state_can_recover(self):
+        compute = FakeCompute(
+            launch_results=[make_instance(p.TARGET_NAME, state=None)],
+            get_results=[SimpleNamespace(), make_instance(p.TARGET_NAME, state="RUNNING")],
+        )
+        with (
+            patch.object(p.time, "sleep"),
+            patch.object(p, "finalize_stop", return_value=0) as stop,
+        ):
+            self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage()), 0)
+        self.assertEqual(len(compute.launches), 1)
+        self.assertEqual(stop.call_args.kwargs["event_payload"]["status"], "created")
+        self.assertFalse(stop.call_args.kwargs["force_error"])
 
     def test_wait_running_429_uses_exponential_backoff(self):
         compute = FakeCompute(

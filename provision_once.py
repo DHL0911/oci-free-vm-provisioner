@@ -211,7 +211,11 @@ def active_compartment_ids(identity_cli, tenancy_id: str) -> list[str]:
 
 def active_availability_domains(identity_cli, tenancy_id: str) -> list[str]:
     ads = paginate_all(identity_cli.list_availability_domains, tenancy_id)
-    return [ad.name for ad in ads if getattr(ad, "name", None)]
+    names = [getattr(ad, "name", None) for ad in ads]
+    # Dropping even one unnamed domain would omit its boot volumes.
+    if not names or any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError("incomplete_usage_metadata:availability_domains")
+    return list(dict.fromkeys(names))
 
 
 def _require_positive_number(value, label: str) -> float:
@@ -264,8 +268,15 @@ def _is_rate_limit(err: oci.exceptions.ServiceError) -> bool:
     return err.status == 429 or err.code == "TooManyRequests"
 
 
-def wait_until_running(compute_cli, instance_id: str, initial_state: str) -> str:
-    state = initial_state
+def _normalize_state(value: object) -> str:
+    state = value.strip() if isinstance(value, str) else ""
+    if not state or state == "UNKNOWN_ENUM_VALUE":
+        return "UNCONFIRMED_STATE"
+    return state
+
+
+def wait_until_running(compute_cli, instance_id: str, initial_state: str | None) -> str:
+    state = _normalize_state(initial_state)
     unconfirmed_reason: str | None = None
     consecutive_429 = 0
     wait_deadline = time.monotonic() + RUNNING_WAIT_TIMEOUT_SECONDS
@@ -277,7 +288,8 @@ def wait_until_running(compute_cli, instance_id: str, initial_state: str) -> str
             break
         time.sleep(min(delay, remaining))
         try:
-            state = compute_cli.get_instance(instance_id).data.lifecycle_state
+            instance = compute_cli.get_instance(instance_id).data
+            state = _normalize_state(getattr(instance, "lifecycle_state", None))
             unconfirmed_reason = None
             consecutive_429 = 0
             delay = RUNNING_POLL_INTERVAL_SECONDS
@@ -356,6 +368,8 @@ def run_loop(
         try:
             compartment_ids = active_compartment_ids(identity_cli, tenancy_id)
             ad_names = active_availability_domains(identity_cli, tenancy_id)
+            if ad not in ad_names:
+                raise ValueError("incomplete_usage_metadata:target_availability_domain")
             target, used_ocpus, used_mem, used_storage_gb = inspect_free_tier_state(
                 compute_cli, blockstorage_cli, compartment_ids, ad_names
             )
@@ -491,7 +505,7 @@ def run_loop(
             continue
 
         inst = response.data
-        final_state = wait_until_running(compute_cli, inst.id, inst.lifecycle_state)
+        final_state = wait_until_running(compute_cli, inst.id, getattr(inst, "lifecycle_state", None))
         if final_state == "TERMINATED":
             log({
                 "status": "launch_failed_after_accept",
