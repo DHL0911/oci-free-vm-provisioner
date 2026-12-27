@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker, { tick } from './worker.mjs';
+
+const now = Date.UTC(2026, 11, 27, 18, 10);
+const minute = 60000;
+const root = '/repos/DHL0911/oci-free-vm-provisioner';
+const workflow = root + '/actions/workflows/oci-provision.yml';
+const finished = { id: 42, status: 'completed', conclusion: 'success',
+  event: 'repository_dispatch', created_at: new Date(now - minute).toISOString() };
+
+function fixture({ selection = 'selected', suspended = null, state = 'active',
+                   runs = [], step = 'success', failure = false } = {}) {
+  const calls = [];
+  async function api(auth, path, data) {
+    calls.push(path);
+    if (path === root + '/installation') {
+      assert.equal(auth, 'jwt');
+      return { id: 7, repository_selection: selection, suspended_at: suspended };
+    }
+    if (path === '/app/installations/7/access_tokens') {
+      assert.equal(auth, 'jwt');
+      assert.deepEqual(data, { repositories: ['oci-free-vm-provisioner'],
+        permissions: { actions: 'read', contents: 'write' } });
+      return { token: 'limited' };
+    }
+    assert.equal(auth, 'limited');
+    if (path === workflow) return { state };
+    if (path === workflow + '/runs?per_page=10') {
+      if (failure) throw new Error('unavailable');
+      return { workflow_runs: runs };
+    }
+    if (path === root + '/actions/runs/42/jobs') {
+      return { jobs: [{ steps: [{
+        name: 'Attempt OCI Always Free A1.Flex launch loop', conclusion: step
+      }] }] };
+    }
+    assert.equal(path, root + '/dispatches');
+    assert.deepEqual(data, { event_type: 'oci-clock', client_payload: { scheduled_at: now } });
+  }
+  return { calls, run: (time = now) => tick(api, 'jwt', time, now) };
+}
+
+test('only a scheduled handler, one scoped dispatch per eligible tick', async () => {
+  assert.deepEqual(Object.keys(worker), ['scheduled']);
+  const f = fixture({ runs: [{ ...finished, created_at: new Date(now - 15 * minute).toISOString() }] });
+  assert.equal(await f.run(), 'sent');
+  assert.equal(f.calls.filter(p => p.endsWith('/dispatches')).length, 1);
+});
+
+test('reject invalid and stale timer events before authentication', async () => {
+  const f = fixture();
+  for (const time of [null, NaN, now - 6 * minute, now + 2 * minute])
+    assert.equal(await f.run(time), 'stale');
+  assert.equal(f.calls.length, 0);
+});
+
+test('reject broad and suspended installations', async () => {
+  for (const opts of [{ selection: 'all' }, { suspended: 'date' }]) {
+    const f = fixture(opts);
+    await assert.rejects(f.run(), /installation/);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('stop when disabled or unable to check run history', async () => {
+  const f = fixture({ state: 'disabled_manually' });
+  assert.equal(await f.run(), 'disabled');
+  assert.equal(f.calls.at(-1), workflow);
+  const broken = fixture({ failure: true });
+  await assert.rejects(broken.run(), /unavailable/);
+  assert.ok(!broken.calls.includes(root + '/dispatches'));
+});
+
+test('suppress running, queued and recent attempts', async () => {
+  for (const run of [finished, { status: 'queued' }, { status: 'in_progress' },
+                     { ...finished, event: 'schedule' }]) {
+    const f = fixture({ runs: [run] });
+    assert.equal(await f.run(), 'busy');
+    assert.ok(!f.calls.includes(root + '/dispatches'));
+  }
+});
+
+test('a skipped backup or rejected event cannot suppress the next tick', async () => {
+  const runs = [{ ...finished, event: 'schedule' }, { ...finished, conclusion: 'skipped' }];
+  assert.equal(await fixture({ runs, step: 'skipped' }).run(), 'sent');
+});

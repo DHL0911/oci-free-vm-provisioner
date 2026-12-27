@@ -1,8 +1,16 @@
 # OCI Always Free VM Provisioner
 
-GitHub Actions에서 매시 07·22·37·52분(KST)에 실행되도록 예약합니다. 실제 시작 시각은 GitHub의 처리 상황에 따라 늦어질 수 있습니다.
-VM 생성 작업은 GitHub의 예약 이벤트가 처음 실행될 때만 시작합니다. 수동 실행과 재실행을 허용하지 않으며, `main`에 푸시하면 단위 테스트만 자동 실행합니다. GitHub에서 예약 실행이 누락되면 다음 예약 시각에 다시 시도합니다.
+Cloudflare Workers Cron이 매시 10·25·40·55분(KST)에 GitHub Actions의 실행 상태를 확인합니다. GitHub 자체 예약도 매시 07·22·37·52분에 유지합니다. 두 서비스에서 지연이나 누락이 발생할 수 있고 실제 VM 생성 작업은 GitHub Actions에서 실행됩니다.
+
+수동 실행과 재실행은 허용하지 않습니다. GitHub 자체 예약과 전용 앱의 `oci-clock` 이벤트만 첫 실행에서 처리합니다. `main`에 푸시하면 단위 테스트만 자동 실행합니다.
+
 실행당 최대 13분 30초간 **90초(+0~10초 지터) 간격**으로 OCI `VM.Standard.A1.Flex` (`2 OCPU / 12GB` ↔ `1 OCPU / 6GB` 교대) 생성을 자동 시도합니다.
+
+## 자동 예약 운영
+- `scheduler/wrangler.jsonc`에 Cloudflare 예약을, `.github/workflows/oci-provision.yml`에 GitHub 예약과 전용 앱의 계정명·발신자 ID를 지정합니다.
+- Worker는 공개 HTTP 주소 없이 예약으로만 동작합니다. GitHub App 인증 정보는 암호화된 Worker Secret `GH_APP`에 보관합니다. 설치 토큰은 이 저장소의 Actions 읽기와 Contents 쓰기로 범위를 제한합니다. Contents 쓰기는 GitHub의 `repository_dispatch`에 필요합니다.
+- Worker는 진행 또는 대기 중인 실행이나 최근 14분 안에 시작된 시도가 있으면 신호를 보내지 않습니다. GitHub 자체 예약도 최근 외부 예약을 확인하며, 두 경로는 같은 동시 실행 제한을 공유합니다.
+- 워크플로우가 비활성화되면 Worker가 상태만 확인하고 신호를 보내지 않습니다. 상태 확인까지 멈추려면 Cloudflare의 `oci-free-vm-clock`에서 Cron Trigger를 제거합니다.
 
 ## 안전장치
 - **비밀값 격리**: 모든 OCI 인증 정보·OCID·SSH 공개키·Slack 웹훅은 GitHub Encrypted Secrets에만 저장되며 코드와 로그에 출력되지 않습니다.
@@ -24,4 +32,5 @@ VM 생성 작업은 GitHub의 예약 이벤트가 처음 실행될 때만 시작
 ## 테스트 실행
 ```sh
 python3 -m unittest discover -v
+node --test scheduler/worker.test.mjs
 ```
