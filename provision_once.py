@@ -21,6 +21,8 @@ WORKFLOW_FILE = "oci-provision.yml"
 KST = timezone(timedelta(hours=9))
 MAX_FREE_OCPUS = 2.0
 MAX_FREE_MEMORY_GB = 12.0
+MAX_FREE_STORAGE_GB = 200
+BOOT_VOLUME_SIZE_GB = 50
 CANDIDATES = (
     {"ocpus": 2.0, "memory_in_gbs": 12.0},
     {"ocpus": 1.0, "memory_in_gbs": 6.0},
@@ -49,7 +51,28 @@ def write_private_file(path: Path, content: str) -> None:
         os.close(fd)
 
 
-def eligible_candidates(remaining_ocpus: float, remaining_memory_gb: float) -> list[dict]:
+def paginate_all(func, *args, **kwargs) -> list:
+    items = []
+    next_page = None
+    while True:
+        call_kwargs = dict(kwargs)
+        if next_page is not None:
+            call_kwargs["page"] = next_page
+        resp = func(*args, **call_kwargs)
+        items.extend(resp.data or [])
+        next_page = getattr(resp, "next_page", None)
+        if not next_page:
+            break
+    return items
+
+
+def eligible_candidates(
+    remaining_ocpus: float,
+    remaining_memory_gb: float,
+    remaining_storage_gb: int,
+) -> list[dict]:
+    if remaining_storage_gb < BOOT_VOLUME_SIZE_GB:
+        return []
     spec = (os.environ.get("TARGET_SPEC") or "auto").strip().lower()
     if spec == "2c12g":
         pool = [CANDIDATES[0]]
@@ -134,24 +157,73 @@ def disable_self_workflow() -> str:
         return "network_error"
 
 
+def finalize_stop(
+    *,
+    header: str,
+    summary: str,
+    body_lines: list[str],
+    footer_prefix: str,
+    event_payload: dict,
+    force_error: bool = False,
+) -> int:
+    disable_status = disable_self_workflow()
+    disable_failed = bool(os.environ.get("GITHUB_REPOSITORY")) and disable_status != "disabled"
+    if disable_status == "disabled":
+        disable_note = "워크플로우 자동 비활성화 완료"
+    elif disable_status == "skipped_no_github_env":
+        disable_note = "로컬 실행(워크플로우 비활성화 생략)"
+    else:
+        disable_note = f"워크플로우 자동 비활성화 실패({disable_status}) — 수동 중지 필요"
+    footer = f"{footer_prefix} · {disable_note}" if footer_prefix else disable_note
+    slack_status = notify_slack(header, summary, body_lines, footer)
+    log({
+        **event_payload,
+        "workflow_disable": disable_status,
+        "slack_notify": slack_status,
+    })
+    if force_error or disable_failed or slack_status != "accepted":
+        return 1
+    return 0
+
+
+def verify_home_region(identity_cli, tenancy_id: str, configured_region: str) -> bool:
+    subscriptions = paginate_all(identity_cli.list_region_subscriptions, tenancy_id)
+    home_regions = [sub.region_name for sub in subscriptions if getattr(sub, "is_home_region", False)]
+    return configured_region in home_regions
+
+
 def active_compartment_ids(identity_cli, tenancy_id: str) -> list[str]:
     compartments = [tenancy_id]
-    try:
-        sub = identity_cli.list_compartments(
-            tenancy_id, compartment_id_in_subtree=True, lifecycle_state="ACTIVE"
-        ).data
-        compartments.extend(item.id for item in sub if item.id and item.id != tenancy_id)
-    except Exception:
-        pass
+    sub = paginate_all(
+        identity_cli.list_compartments,
+        tenancy_id,
+        compartment_id_in_subtree=True,
+        lifecycle_state="ACTIVE",
+    )
+    for item in sub:
+        if item.id and item.id not in compartments:
+            compartments.append(item.id)
     return compartments
 
 
-def inspect_a1_state(compute_cli, compartment_ids: list[str]) -> tuple[object | None, float, float]:
+def active_availability_domains(identity_cli, tenancy_id: str) -> list[str]:
+    ads = paginate_all(identity_cli.list_availability_domains, tenancy_id)
+    return [ad.name for ad in ads if getattr(ad, "name", None)]
+
+
+def inspect_free_tier_state(
+    compute_cli,
+    blockstorage_cli,
+    compartment_ids: list[str],
+    ad_names: list[str],
+) -> tuple[object | None, float, float, int]:
     target = None
     used_ocpus = 0.0
     used_mem = 0.0
+    used_storage_gb = 0
+
     for cid in compartment_ids:
-        for inst in compute_cli.list_instances(cid).data:
+        for inst in paginate_all(compute_cli.list_instances, cid):
             if inst.lifecycle_state in ("TERMINATED", "TERMINATING"):
                 continue
             if inst.display_name == TARGET_NAME and target is None:
@@ -160,28 +232,287 @@ def inspect_a1_state(compute_cli, compartment_ids: list[str]) -> tuple[object | 
                 shape_cfg = getattr(inst, "shape_config", None)
                 used_ocpus += float(getattr(shape_cfg, "ocpus", 0.0) or 0.0)
                 used_mem += float(getattr(shape_cfg, "memory_in_gbs", 0.0) or 0.0)
-    return target, used_ocpus, used_mem
+
+        for ad in ad_names:
+            for bv in paginate_all(
+                blockstorage_cli.list_boot_volumes,
+                availability_domain=ad,
+                compartment_id=cid,
+            ):
+                if bv.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+                    used_storage_gb += int(getattr(bv, "size_in_gbs", 0) or 0)
+
+        for vol in paginate_all(blockstorage_cli.list_volumes, compartment_id=cid):
+            if vol.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+                used_storage_gb += int(getattr(vol, "size_in_gbs", 0) or 0)
+
+    return target, used_ocpus, used_mem, used_storage_gb
 
 
 def wait_until_running(compute_cli, instance_id: str, initial_state: str) -> str:
     state = initial_state
+    saw_404 = False
     wait_deadline = time.monotonic() + RUNNING_WAIT_TIMEOUT_SECONDS
     while state not in ("RUNNING", "TERMINATED", "TERMINATING") and time.monotonic() < wait_deadline:
         time.sleep(RUNNING_POLL_INTERVAL_SECONDS)
         try:
             state = compute_cli.get_instance(instance_id).data.lifecycle_state
+            saw_404 = False
         except oci.exceptions.ServiceError as err:
-            if err.status == 404:
-                return "TERMINATED"
             log({"phase": "wait_running", "http_status": err.status, "code": err.code})
+            if err.status == 404:
+                # 404 may indicate insufficient read permission or eventual consistency, not termination.
+                saw_404 = True
+            elif err.status in (401, 403):
+                return "UNCONFIRMED_AUTH"
+    if state not in ("RUNNING", "TERMINATED", "TERMINATING") and saw_404:
+        return "UNCONFIRMED_404"
     return state
+
+
+def _is_rate_limit(err: oci.exceptions.ServiceError) -> bool:
+    return err.status == 429 or err.code == "TooManyRequests"
+
+
+def run_loop(
+    *,
+    identity_cli,
+    compute_cli,
+    blockstorage_cli,
+    tenancy_id: str,
+    region: str,
+    ad: str,
+    subnet_id: str,
+    image_id: str,
+    ssh_pub: str,
+    max_run_seconds: int,
+) -> int:
+    deadline = time.monotonic() + max_run_seconds
+    run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or "1")
+
+    try:
+        if not verify_home_region(identity_cli, tenancy_id, region):
+            return finalize_stop(
+                header="⚠️ 홈 리전 불일치로 중단",
+                summary=f"설정 리전 {region}은 Always Free 홈 리전이 아닙니다",
+                body_lines=[
+                    f"• *설정 리전*: `{region}`",
+                    "",
+                    "Always Free 인스턴스는 홈 리전에서만 무료입니다. 과금 방지를 위해 중단했습니다.",
+                ],
+                footer_prefix="홈 리전 검증 실패",
+                event_payload={"status": "non_home_region", "region": region},
+                force_error=True,
+            )
+    except oci.exceptions.ServiceError as err:
+        log({"phase": "verify_home_region", "http_status": err.status, "code": err.code})
+        if err.status in (401, 403):
+            return 1
+        if _is_rate_limit(err):
+            time.sleep(RATE_LIMIT_BASE_SECONDS)
+        return 0
+
+    attempt = 0
+    consecutive_429 = 0
+    while True:
+        try:
+            compartment_ids = active_compartment_ids(identity_cli, tenancy_id)
+            ad_names = active_availability_domains(identity_cli, tenancy_id)
+            target, used_ocpus, used_mem, used_storage_gb = inspect_free_tier_state(
+                compute_cli, blockstorage_cli, compartment_ids, ad_names
+            )
+        except oci.exceptions.ServiceError as err:
+            log({"phase": "preflight_usage", "attempt": attempt + 1, "http_status": err.status, "code": err.code})
+            if err.status in (401, 403):
+                return 1
+            if _is_rate_limit(err):
+                consecutive_429 += 1
+                sleep_seconds = min(RATE_LIMIT_MAX_SECONDS, RATE_LIMIT_BASE_SECONDS * (2 ** (consecutive_429 - 1)))
+                time.sleep(sleep_seconds)
+                if time.monotonic() >= deadline:
+                    return 0
+                continue
+            sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
+            if time.monotonic() + sleep_seconds >= deadline:
+                return 0
+            time.sleep(sleep_seconds)
+            continue
+        except Exception as err:
+            log({"phase": "preflight_usage", "attempt": attempt + 1, "error": type(err).__name__})
+            sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
+            if time.monotonic() + sleep_seconds >= deadline:
+                return 0
+            time.sleep(sleep_seconds)
+            continue
+
+        if target is not None:
+            return finalize_stop(
+                header="ℹ️ OCI 목표 VM 이미 존재",
+                summary=f"{target.display_name} ({target.shape}, {target.lifecycle_state})",
+                body_lines=[
+                    f"• *이름*: `{target.display_name}`",
+                    f"• *스펙*: `{target.shape}`",
+                    f"• *상태*: `{target.lifecycle_state}`",
+                    f"• *리전*: `{region}`",
+                    "",
+                    "기존 목표 인스턴스가 확인되어 자동 재시도를 중단했습니다.",
+                ],
+                footer_prefix="기존 인스턴스 확인",
+                event_payload={
+                    "status": "already_exists",
+                    "name": target.display_name,
+                    "shape": target.shape,
+                    "lifecycle_state": target.lifecycle_state,
+                },
+            )
+
+        remaining_ocpus = max(0.0, MAX_FREE_OCPUS - used_ocpus)
+        remaining_mem = max(0.0, MAX_FREE_MEMORY_GB - used_mem)
+        remaining_storage_gb = max(0, MAX_FREE_STORAGE_GB - used_storage_gb)
+        candidates = eligible_candidates(remaining_ocpus, remaining_mem, remaining_storage_gb)
+        if not candidates:
+            return finalize_stop(
+                header="⚠️ OCI 무료 한도 부족으로 중단",
+                summary=f"잔여 {remaining_ocpus:g} OCPU / {remaining_mem:g}GB / 스토리지 {remaining_storage_gb}GB",
+                body_lines=[
+                    f"• *현재 A1 사용량*: {used_ocpus:g} OCPU / {used_mem:g}GB (한도 {MAX_FREE_OCPUS:g} OCPU / {MAX_FREE_MEMORY_GB:g}GB)",
+                    f"• *현재 볼륨 사용량*: {used_storage_gb}GB (한도 {MAX_FREE_STORAGE_GB}GB, 필요 {BOOT_VOLUME_SIZE_GB}GB)",
+                    f"• *리전*: `{region}`",
+                    "",
+                    "무료 한도 초과 과금을 막기 위해 자동 생성을 중단했습니다.",
+                ],
+                footer_prefix="무료 한도 검증",
+                event_payload={
+                    "status": "free_tier_limit_reached",
+                    "used_ocpus": used_ocpus,
+                    "used_memory_gb": used_mem,
+                    "used_storage_gb": used_storage_gb,
+                    "remaining_ocpus": remaining_ocpus,
+                    "remaining_memory_gb": remaining_mem,
+                    "remaining_storage_gb": remaining_storage_gb,
+                },
+            )
+
+        shape_cfg = candidates[(run_number + attempt) % len(candidates)]
+        attempt += 1
+        try:
+            response = compute_cli.launch_instance(
+                oci.core.models.LaunchInstanceDetails(
+                    availability_domain=ad,
+                    compartment_id=tenancy_id,
+                    display_name=TARGET_NAME,
+                    shape=SHAPE,
+                    shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(**shape_cfg),
+                    source_details=oci.core.models.InstanceSourceViaImageDetails(
+                        source_type="image",
+                        image_id=image_id,
+                        boot_volume_size_in_gbs=BOOT_VOLUME_SIZE_GB,
+                    ),
+                    create_vnic_details=oci.core.models.CreateVnicDetails(
+                        subnet_id=subnet_id,
+                        assign_public_ip=True,
+                    ),
+                    metadata={"ssh_authorized_keys": ssh_pub},
+                )
+            )
+        except oci.exceptions.ServiceError as err:
+            msg = (err.message or "").strip()
+            rate_limited = _is_rate_limit(err)
+            if rate_limited:
+                consecutive_429 += 1
+                sleep_seconds = min(RATE_LIMIT_MAX_SECONDS, RATE_LIMIT_BASE_SECONDS * (2 ** (consecutive_429 - 1)))
+            else:
+                consecutive_429 = 0
+                sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
+            log({
+                "status": "retry_later",
+                "attempt": attempt,
+                "shape": SHAPE,
+                "shape_config": shape_cfg,
+                "remaining_free": {
+                    "ocpus": remaining_ocpus,
+                    "memory_in_gbs": remaining_mem,
+                    "storage_gb": remaining_storage_gb,
+                },
+                "http_status": err.status,
+                "code": err.code,
+                "capacity_full": "Out of host capacity" in msg or "Out of capacity" in msg,
+                "next_sleep_seconds": round(sleep_seconds, 1),
+            })
+            if err.status in (401, 403):
+                return 1
+            if rate_limited:
+                # Honor 429 backoff even past deadline so concurrency blocks immediate next run.
+                time.sleep(sleep_seconds)
+                if time.monotonic() >= deadline:
+                    return 0
+                continue
+            if time.monotonic() + sleep_seconds >= deadline:
+                return 0
+            time.sleep(sleep_seconds)
+            continue
+
+        inst = response.data
+        final_state = wait_until_running(compute_cli, inst.id, inst.lifecycle_state)
+        if final_state == "TERMINATED":
+            log({
+                "status": "launch_failed_after_accept",
+                "attempt": attempt,
+                "shape": SHAPE,
+                "shape_config": shape_cfg,
+                "lifecycle_state": final_state,
+            })
+            sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
+            if time.monotonic() + sleep_seconds >= deadline:
+                return 0
+            time.sleep(sleep_seconds)
+            continue
+
+        spec_text = f"{int(shape_cfg['ocpus'])} OCPU / {int(shape_cfg['memory_in_gbs'])}GB"
+        if final_state == "RUNNING":
+            header = "🎉 OCI 무료 VM 생성 완료 (RUNNING)"
+            footer_prefix = "RUNNING 확인 완료"
+            status_code = "created"
+            needs_manual = False
+        elif final_state in ("UNCONFIRMED_404", "UNCONFIRMED_AUTH"):
+            header = "⚠️ OCI VM 생성 접수됨 (상태 확인 실패 — 수동 확인 필요)"
+            footer_prefix = f"상태 조회 불가({final_state}) · 중복 생성 방지 중단"
+            status_code = "created_unconfirmed"
+            needs_manual = True
+        else:
+            header = "⏳ OCI 무료 VM 생성 중 (상태 확인 필요)"
+            footer_prefix = f"현재 상태 {final_state}"
+            status_code = "created_pending"
+            needs_manual = False
+
+        return finalize_stop(
+            header=header,
+            summary=f"{SHAPE} ({spec_text}, {final_state})",
+            body_lines=[
+                f"• *이름*: `{TARGET_NAME}`",
+                f"• *스펙*: `{SHAPE}` ({spec_text}, {BOOT_VOLUME_SIZE_GB}GB)",
+                f"• *상태*: `{final_state}`",
+                f"• *리전*: `{region}`",
+                "",
+                "OCI 콘솔에서 인스턴스 상태와 공인 IP를 확인하세요.",
+            ],
+            footer_prefix=footer_prefix,
+            event_payload={
+                "status": status_code,
+                "attempt": attempt,
+                "name": inst.display_name,
+                "shape": inst.shape,
+                "shape_config": shape_cfg,
+                "lifecycle_state": final_state,
+            },
+            force_error=needs_manual,
+        )
 
 
 def main() -> int:
     cfg_path = Path("/tmp/oci_config")
     key_path = Path("/tmp/oci_api_key.pem")
     max_run_seconds = max(10, int(os.environ.get("MAX_RUN_SECONDS") or "810"))
-    deadline = time.monotonic() + max_run_seconds
 
     try:
         write_private_file(cfg_path, os.environ["OCI_CONFIG"])
@@ -194,194 +525,23 @@ def main() -> int:
         cfg = oci.config.from_file(file_location=str(cfg_path))
         tenancy_id = cfg["tenancy"]
         region = cfg.get("region", "unknown")
-        identity_cli = oci.identity.IdentityClient(
-            cfg, retry_strategy=oci.retry.NoneRetryStrategy()
+        no_retry = oci.retry.NoneRetryStrategy()
+        identity_cli = oci.identity.IdentityClient(cfg, retry_strategy=no_retry)
+        compute_cli = oci.core.ComputeClient(cfg, retry_strategy=no_retry)
+        blockstorage_cli = oci.core.BlockstorageClient(cfg, retry_strategy=no_retry)
+
+        return run_loop(
+            identity_cli=identity_cli,
+            compute_cli=compute_cli,
+            blockstorage_cli=blockstorage_cli,
+            tenancy_id=tenancy_id,
+            region=region,
+            ad=ad,
+            subnet_id=subnet_id,
+            image_id=image_id,
+            ssh_pub=ssh_pub,
+            max_run_seconds=max_run_seconds,
         )
-        compute_cli = oci.core.ComputeClient(
-            cfg, retry_strategy=oci.retry.NoneRetryStrategy()
-        )
-        compartment_ids = active_compartment_ids(identity_cli, tenancy_id)
-        run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or "1")
-
-        attempt = 0
-        consecutive_429 = 0
-        while True:
-            try:
-                target, used_ocpus, used_mem = inspect_a1_state(compute_cli, compartment_ids)
-            except oci.exceptions.ServiceError as err:
-                log({"phase": "list_instances", "attempt": attempt + 1, "http_status": err.status, "code": err.code})
-                if err.status in (401, 403):
-                    return 1
-                if err.status == 429 or err.code == "TooManyRequests":
-                    consecutive_429 += 1
-                    sleep_seconds = min(RATE_LIMIT_MAX_SECONDS, RATE_LIMIT_BASE_SECONDS * (2 ** (consecutive_429 - 1)))
-                    # Honor cooldown even past deadline so concurrency holds the next scheduled run.
-                    time.sleep(sleep_seconds)
-                    if time.monotonic() >= deadline:
-                        return 0
-                    continue
-                sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
-                if time.monotonic() + sleep_seconds >= deadline:
-                    return 0
-                time.sleep(sleep_seconds)
-                continue
-
-            if target is not None:
-                slack_status = notify_slack(
-                    "ℹ️ OCI 목표 VM 이미 존재",
-                    f"{target.display_name} ({target.shape}, {target.lifecycle_state})",
-                    [
-                        f"• *이름*: `{target.display_name}`",
-                        f"• *스펙*: `{target.shape}`",
-                        f"• *상태*: `{target.lifecycle_state}`",
-                        f"• *리전*: `{region}`",
-                        "",
-                        "기존 목표 인스턴스가 확인되어 자동 재시도를 중단했습니다.",
-                    ],
-                    "워크플로우 자동 비활성화됨",
-                )
-                disable_status = disable_self_workflow()
-                log({
-                    "status": "already_exists",
-                    "name": target.display_name,
-                    "shape": target.shape,
-                    "lifecycle_state": target.lifecycle_state,
-                    "slack_notify": slack_status,
-                    "workflow_disable": disable_status,
-                })
-                return 0
-
-            remaining_ocpus = max(0.0, MAX_FREE_OCPUS - used_ocpus)
-            remaining_mem = max(0.0, MAX_FREE_MEMORY_GB - used_mem)
-            candidates = eligible_candidates(remaining_ocpus, remaining_mem)
-            if not candidates:
-                slack_status = notify_slack(
-                    "⚠️ OCI A1 무료 한도 부족으로 중단",
-                    f"잔여 {remaining_ocpus:g} OCPU / {remaining_mem:g}GB",
-                    [
-                        f"• *현재 A1 사용량*: {used_ocpus:g} OCPU / {used_mem:g}GB",
-                        f"• *Always Free 한도*: {MAX_FREE_OCPUS:g} OCPU / {MAX_FREE_MEMORY_GB:g}GB",
-                        f"• *리전*: `{region}`",
-                        "",
-                        "무료 한도 초과 과금을 막기 위해 자동 생성을 중단했습니다.",
-                    ],
-                    "워크플로우 자동 비활성화됨",
-                )
-                disable_status = disable_self_workflow()
-                log({
-                    "status": "free_tier_limit_reached",
-                    "used_ocpus": used_ocpus,
-                    "used_memory_gb": used_mem,
-                    "remaining_ocpus": remaining_ocpus,
-                    "remaining_memory_gb": remaining_mem,
-                    "slack_notify": slack_status,
-                    "workflow_disable": disable_status,
-                })
-                return 0
-
-            shape_cfg = candidates[(run_number + attempt) % len(candidates)]
-            attempt += 1
-            try:
-                response = compute_cli.launch_instance(
-                    oci.core.models.LaunchInstanceDetails(
-                        availability_domain=ad,
-                        compartment_id=tenancy_id,
-                        display_name=TARGET_NAME,
-                        shape=SHAPE,
-                        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(**shape_cfg),
-                        source_details=oci.core.models.InstanceSourceViaImageDetails(
-                            source_type="image",
-                            image_id=image_id,
-                            boot_volume_size_in_gbs=50,
-                        ),
-                        create_vnic_details=oci.core.models.CreateVnicDetails(
-                            subnet_id=subnet_id,
-                            assign_public_ip=True,
-                        ),
-                        metadata={"ssh_authorized_keys": ssh_pub},
-                    )
-                )
-            except oci.exceptions.ServiceError as err:
-                msg = (err.message or "").strip()
-                rate_limited = err.status == 429 or err.code == "TooManyRequests"
-                if rate_limited:
-                    consecutive_429 += 1
-                    sleep_seconds = min(RATE_LIMIT_MAX_SECONDS, RATE_LIMIT_BASE_SECONDS * (2 ** (consecutive_429 - 1)))
-                else:
-                    consecutive_429 = 0
-                    sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
-                log({
-                    "status": "retry_later",
-                    "attempt": attempt,
-                    "shape": SHAPE,
-                    "shape_config": shape_cfg,
-                    "remaining_free": {"ocpus": remaining_ocpus, "memory_in_gbs": remaining_mem},
-                    "http_status": err.status,
-                    "code": err.code,
-                    "capacity_full": "Out of host capacity" in msg or "Out of capacity" in msg,
-                    "next_sleep_seconds": round(sleep_seconds, 1),
-                })
-                if err.status in (401, 403):
-                    return 1
-                if rate_limited:
-                    # Honor 429 backoff even past deadline so concurrency blocks immediate next run.
-                    time.sleep(sleep_seconds)
-                    if time.monotonic() >= deadline:
-                        return 0
-                    continue
-                if time.monotonic() + sleep_seconds >= deadline:
-                    return 0
-                time.sleep(sleep_seconds)
-                continue
-
-            inst = response.data
-            final_state = wait_until_running(compute_cli, inst.id, inst.lifecycle_state)
-            if final_state in ("TERMINATED", "TERMINATING"):
-                log({
-                    "status": "launch_failed_after_accept",
-                    "attempt": attempt,
-                    "shape": SHAPE,
-                    "shape_config": shape_cfg,
-                    "lifecycle_state": final_state,
-                })
-                sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
-                if time.monotonic() + sleep_seconds >= deadline:
-                    return 0
-                time.sleep(sleep_seconds)
-                continue
-
-            spec_text = f"{int(shape_cfg['ocpus'])} OCPU / {int(shape_cfg['memory_in_gbs'])}GB"
-            if final_state == "RUNNING":
-                header = "🎉 OCI 무료 VM 생성 완료 (RUNNING)"
-                footer = "RUNNING 확인 완료 · 워크플로우 자동 비활성화됨"
-            else:
-                header = "⏳ OCI 무료 VM 생성 중 (상태 확인 필요)"
-                footer = f"현재 상태 {final_state} · 중복 생성 방지를 위해 워크플로우 비활성화됨"
-            slack_status = notify_slack(
-                header,
-                f"{SHAPE} ({spec_text})",
-                [
-                    f"• *이름*: `{TARGET_NAME}`",
-                    f"• *스펙*: `{SHAPE}` ({spec_text}, 50GB)",
-                    f"• *상태*: `{final_state}`",
-                    f"• *리전*: `{region}`",
-                    "",
-                    "OCI 콘솔 또는 로컬 스크립트에서 공인 IP를 확인한 뒤 SSH 접속하세요.",
-                ],
-                footer,
-            )
-            disable_status = disable_self_workflow()
-            log({
-                "status": "created" if final_state == "RUNNING" else "created_pending",
-                "attempt": attempt,
-                "name": inst.display_name,
-                "shape": inst.shape,
-                "shape_config": shape_cfg,
-                "lifecycle_state": final_state,
-                "slack_notify": slack_status,
-                "workflow_disable": disable_status,
-            })
-            return 0
     finally:
         for path in (cfg_path, key_path):
             try:
