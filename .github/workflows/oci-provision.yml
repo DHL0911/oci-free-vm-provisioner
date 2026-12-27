@@ -1,0 +1,52 @@
+name: OCI Free VM Provisioner
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: "Shape config to attempt"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - 2c12g
+          - 1c6g
+      max_seconds:
+        description: "Max loop duration in seconds"
+        type: string
+        default: "720"
+
+concurrency:
+  group: oci-free-vm-provision
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Attempt OCI Always Free A1.Flex launch loop
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_API_KEY_PEM: ${{ secrets.OCI_API_KEY_PEM }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          OCI_AD: ${{ secrets.OCI_AD }}
+          OCI_SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SPEC: ${{ inputs.spec || 'auto' }}
+          MAX_RUN_SECONDS: ${{ inputs.max_seconds || '720' }}
+        run: python provision_once.py
