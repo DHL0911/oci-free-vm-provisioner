@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ RATE_LIMIT_BASE_SECONDS = 180.0
 RATE_LIMIT_MAX_SECONDS = 600.0
 RUNNING_WAIT_TIMEOUT_SECONDS = 180.0
 RUNNING_POLL_INTERVAL_SECONDS = 5.0
+RUNNING_429_BASE_SECONDS = 10.0
+RUNNING_429_MAX_SECONDS = 60.0
 _WEBHOOK_RE = re.compile(
     r"https://hooks\.slack\.com/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]+"
 )
@@ -153,7 +156,7 @@ def disable_self_workflow() -> str:
             return "disabled" if resp.status in (200, 204) else f"http_{resp.status}"
     except HTTPError as err:
         return f"http_{err.code}"
-    except URLError:
+    except (URLError, TimeoutError, OSError, HTTPException):
         return "network_error"
 
 
@@ -211,6 +214,12 @@ def active_availability_domains(identity_cli, tenancy_id: str) -> list[str]:
     return [ad.name for ad in ads if getattr(ad, "name", None)]
 
 
+def _require_positive_number(value, label: str) -> float:
+    if type(value) not in (int, float) or value <= 0:
+        raise ValueError(f"incomplete_usage_metadata:{label}")
+    return float(value)
+
+
 def inspect_free_tier_state(
     compute_cli,
     blockstorage_cli,
@@ -230,8 +239,10 @@ def inspect_free_tier_state(
                 target = inst
             if inst.shape == SHAPE:
                 shape_cfg = getattr(inst, "shape_config", None)
-                used_ocpus += float(getattr(shape_cfg, "ocpus", 0.0) or 0.0)
-                used_mem += float(getattr(shape_cfg, "memory_in_gbs", 0.0) or 0.0)
+                if shape_cfg is None:
+                    raise ValueError("incomplete_usage_metadata:shape_config")
+                used_ocpus += _require_positive_number(getattr(shape_cfg, "ocpus", None), "ocpus")
+                used_mem += _require_positive_number(getattr(shape_cfg, "memory_in_gbs", None), "memory_in_gbs")
 
         for ad in ad_names:
             for bv in paginate_all(
@@ -240,38 +251,62 @@ def inspect_free_tier_state(
                 compartment_id=cid,
             ):
                 if bv.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-                    used_storage_gb += int(getattr(bv, "size_in_gbs", 0) or 0)
+                    used_storage_gb += int(_require_positive_number(getattr(bv, "size_in_gbs", None), "boot_volume_size"))
 
         for vol in paginate_all(blockstorage_cli.list_volumes, compartment_id=cid):
             if vol.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-                used_storage_gb += int(getattr(vol, "size_in_gbs", 0) or 0)
+                used_storage_gb += int(_require_positive_number(getattr(vol, "size_in_gbs", None), "block_volume_size"))
 
     return target, used_ocpus, used_mem, used_storage_gb
 
 
+def _is_rate_limit(err: oci.exceptions.ServiceError) -> bool:
+    return err.status == 429 or err.code == "TooManyRequests"
+
+
 def wait_until_running(compute_cli, instance_id: str, initial_state: str) -> str:
     state = initial_state
-    saw_404 = False
+    unconfirmed_reason: str | None = None
+    consecutive_429 = 0
     wait_deadline = time.monotonic() + RUNNING_WAIT_TIMEOUT_SECONDS
-    while state not in ("RUNNING", "TERMINATED", "TERMINATING") and time.monotonic() < wait_deadline:
-        time.sleep(RUNNING_POLL_INTERVAL_SECONDS)
+    delay = RUNNING_POLL_INTERVAL_SECONDS
+
+    while state not in ("RUNNING", "TERMINATED", "TERMINATING"):
+        remaining = wait_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
         try:
             state = compute_cli.get_instance(instance_id).data.lifecycle_state
-            saw_404 = False
+            unconfirmed_reason = None
+            consecutive_429 = 0
+            delay = RUNNING_POLL_INTERVAL_SECONDS
         except oci.exceptions.ServiceError as err:
             log({"phase": "wait_running", "http_status": err.status, "code": err.code})
             if err.status == 404:
                 # 404 may indicate insufficient read permission or eventual consistency, not termination.
-                saw_404 = True
+                unconfirmed_reason = "UNCONFIRMED_404"
+                consecutive_429 = 0
+                delay = RUNNING_POLL_INTERVAL_SECONDS
             elif err.status in (401, 403):
                 return "UNCONFIRMED_AUTH"
-    if state not in ("RUNNING", "TERMINATED", "TERMINATING") and saw_404:
-        return "UNCONFIRMED_404"
+            elif _is_rate_limit(err):
+                unconfirmed_reason = "UNCONFIRMED_429"
+                consecutive_429 += 1
+                delay = min(RUNNING_429_MAX_SECONDS, RUNNING_429_BASE_SECONDS * (2 ** (consecutive_429 - 1)))
+            else:
+                unconfirmed_reason = "UNCONFIRMED_ERROR"
+                consecutive_429 = 0
+                delay = RUNNING_POLL_INTERVAL_SECONDS
+        except Exception as err:
+            log({"phase": "wait_running", "error": type(err).__name__})
+            unconfirmed_reason = "UNCONFIRMED_NETWORK"
+            consecutive_429 = 0
+            delay = RUNNING_POLL_INTERVAL_SECONDS
+
+    if state not in ("RUNNING", "TERMINATED", "TERMINATING") and unconfirmed_reason is not None:
+        return unconfirmed_reason
     return state
-
-
-def _is_rate_limit(err: oci.exceptions.ServiceError) -> bool:
-    return err.status == 429 or err.code == "TooManyRequests"
 
 
 def run_loop(
@@ -311,6 +346,9 @@ def run_loop(
         if _is_rate_limit(err):
             time.sleep(RATE_LIMIT_BASE_SECONDS)
         return 0
+    except Exception as err:
+        log({"phase": "verify_home_region", "error": type(err).__name__})
+        return 0
 
     attempt = 0
     consecutive_429 = 0
@@ -338,7 +376,7 @@ def run_loop(
             time.sleep(sleep_seconds)
             continue
         except Exception as err:
-            log({"phase": "preflight_usage", "attempt": attempt + 1, "error": type(err).__name__})
+            log({"phase": "preflight_usage", "attempt": attempt + 1, "error": type(err).__name__, "detail": str(err)})
             sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
             if time.monotonic() + sleep_seconds >= deadline:
                 return 0
@@ -474,7 +512,7 @@ def run_loop(
             footer_prefix = "RUNNING 확인 완료"
             status_code = "created"
             needs_manual = False
-        elif final_state in ("UNCONFIRMED_404", "UNCONFIRMED_AUTH"):
+        elif final_state.startswith("UNCONFIRMED_"):
             header = "⚠️ OCI VM 생성 접수됨 (상태 확인 실패 — 수동 확인 필요)"
             footer_prefix = f"상태 조회 불가({final_state}) · 중복 생성 방지 중단"
             status_code = "created_unconfirmed"

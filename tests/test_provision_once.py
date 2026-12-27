@@ -19,13 +19,15 @@ def make_instance(
     ocpus=1.0,
     mem=6.0,
     inst_id="inst-1",
+    with_shape_config=True,
 ):
+    shape_config = SimpleNamespace(ocpus=ocpus, memory_in_gbs=mem) if with_shape_config else None
     return SimpleNamespace(
         id=inst_id,
         display_name=name,
         shape=shape,
         lifecycle_state=state,
-        shape_config=SimpleNamespace(ocpus=ocpus, memory_in_gbs=mem),
+        shape_config=shape_config,
     )
 
 
@@ -122,6 +124,34 @@ class ProvisionOnceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(compute.launches, [])
 
+    def test_missing_instance_shape_or_volume_size_holds_launch_fail_closed(self):
+        for label, compute, bs in (
+            (
+                "missing_shape_config",
+                FakeCompute(instances_by_cid={"root": [[make_instance("other", with_shape_config=False)]]}),
+                FakeBlockStorage(),
+            ),
+            (
+                "missing_ocpus",
+                FakeCompute(instances_by_cid={"root": [[make_instance("other", ocpus=None, mem=6.0)]]}),
+                FakeBlockStorage(),
+            ),
+            (
+                "missing_boot_volume_size",
+                FakeCompute(),
+                FakeBlockStorage(boot_by_cid={"root": [[SimpleNamespace(lifecycle_state="AVAILABLE", size_in_gbs=None)]]}),
+            ),
+            (
+                "missing_block_volume_size",
+                FakeCompute(),
+                FakeBlockStorage(vol_by_cid={"root": [[SimpleNamespace(lifecycle_state="AVAILABLE", size_in_gbs=0)]]}),
+            ),
+        ):
+            with self.subTest(case=label), patch.object(p.time, "sleep"):
+                code = self._run(FakeIdentity(), compute, bs, max_run_seconds=1)
+                self.assertEqual(code, 0)
+                self.assertEqual(compute.launches, [])
+
     def test_pagination_across_compartments_and_instances_enforces_free_quota(self):
         identity = FakeIdentity(comp_pages=[
             [SimpleNamespace(id="c1")],
@@ -196,6 +226,67 @@ class ProvisionOnceTests(unittest.TestCase):
         dis.assert_called_once()
         slk.assert_called_once()
         self.assertIn("UNCONFIRMED_404", slk.call_args.args[1])
+
+    def test_wait_running_network_error_still_disables_and_notifies_without_relaunch(self):
+        identity = FakeIdentity()
+        compute = FakeCompute(
+            launch_results=[make_instance(p.TARGET_NAME, state="PROVISIONING", ocpus=2.0, mem=12.0)],
+            get_results=[ConnectionResetError("connection dropped")],
+        )
+        bs = FakeBlockStorage()
+        ticks = iter([0.0, 0.0, 1.0, 200.0])
+        with (
+            patch.dict(os.environ, {"GITHUB_REPOSITORY": "DHL0911/repo", "GITHUB_TOKEN": "tok"}),
+            patch.object(p.time, "monotonic", side_effect=lambda: next(ticks, 200.0)),
+            patch.object(p.time, "sleep"),
+            patch.object(p, "disable_self_workflow", return_value="disabled") as dis,
+            patch.object(p, "notify_slack", return_value="accepted") as slk,
+        ):
+            code = self._run(identity, compute, bs, max_run_seconds=300)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(compute.launches), 1)
+        dis.assert_called_once()
+        slk.assert_called_once()
+        self.assertIn("UNCONFIRMED_NETWORK", slk.call_args.args[1])
+
+    def test_wait_running_429_uses_exponential_backoff(self):
+        compute = FakeCompute(
+            get_results=[
+                service_error(429, "TooManyRequests", "rate limited"),
+                service_error(429, "TooManyRequests", "rate limited"),
+                make_instance(p.TARGET_NAME, state="RUNNING"),
+            ],
+        )
+        sleeps = []
+        now = [0.0]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with (
+            patch.object(p.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(p.time, "sleep", side_effect=fake_sleep),
+        ):
+            final_state = p.wait_until_running(compute, "inst-1", "PROVISIONING")
+        self.assertEqual(final_state, "RUNNING")
+        self.assertEqual(sleeps, [5.0, 10.0, 20.0])
+
+    def test_disable_timeout_still_sends_slack_and_exits_nonzero(self):
+        identity = FakeIdentity()
+        compute = FakeCompute(
+            instances_by_cid={"root": [[make_instance(p.TARGET_NAME, state="RUNNING")]]},
+        )
+        bs = FakeBlockStorage()
+        with (
+            patch.dict(os.environ, {"GITHUB_REPOSITORY": "DHL0911/repo", "GITHUB_TOKEN": "tok"}),
+            patch.object(p, "urlopen", side_effect=TimeoutError("timed out")),
+            patch.object(p, "notify_slack", return_value="accepted") as slk,
+        ):
+            code = self._run(identity, compute, bs)
+        self.assertEqual(code, 1)
+        slk.assert_called_once()
+        self.assertIn("실패(network_error)", slk.call_args.args[3])
 
     def test_disable_runs_before_slack_and_failure_returns_nonzero(self):
         identity = FakeIdentity()
