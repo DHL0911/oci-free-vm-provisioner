@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import worker, { tick } from './worker.mjs';
 
+const { triggers } = JSON.parse(readFileSync(new URL('./wrangler.jsonc', import.meta.url)));
 const now = Date.UTC(2026, 11, 27, 18, 10);
 const minute = 60000;
 const root = '/repos/DHL0911/oci-free-vm-provisioner';
@@ -92,7 +94,7 @@ test('the scheduled handler uses Workers-compatible fetch and refuses redirects'
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const key = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
   const env = { GH_APP: JSON.stringify({ client: 'test', key }) };
-  const controller = { scheduledTime: Date.now(), noRetry() {} };
+  const controller = { cron: triggers.crons[0], scheduledTime: Date.now(), noRetry() {} };
   const mock = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://api.github.com' + root + '/installation');
     assert.equal(options.redirect, 'manual');
@@ -101,4 +103,8 @@ test('the scheduled handler uses Workers-compatible fetch and refuses redirects'
   });
   await assert.rejects(worker.scheduled(controller, env), /GitHub HTTP 302/);
   assert.equal(mock.mock.callCount(), 1);
+});
+
+test('ignore unexpected timers even while Cloudflare propagates a change', async () => {
+  await worker.scheduled({ cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} }, {});
 });

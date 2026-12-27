@@ -66,6 +66,7 @@ export async function tick(api, jwt, scheduledTime, now) {
 export default {
   async scheduled(controller, env) {
     controller.noRetry();
+    if (controller.cron !== '10,25,40,55 * * * *') return;
     const now = Date.now();
     const jwt = await appJWT(JSON.parse(env.GH_APP), now);
     const result = await tick(github, jwt, controller.scheduledTime, now);
