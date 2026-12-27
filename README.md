@@ -1,6 +1,7 @@
 # OCI Always Free VM Provisioner
 
-GitHub Actions로 매 15분마다 최대 13분 30초간 **90초(+0~10초 지터) 간격**으로 OCI `VM.Standard.A1.Flex` (`2 OCPU / 12GB` ↔ `1 OCPU / 6GB` 교대) 생성을 자동 시도합니다.
+GitHub Actions에서 매시 07·22·37·52분(KST)에 실행되도록 예약합니다. 실제 시작 시각은 GitHub의 처리 상황에 따라 늦어질 수 있습니다.
+실행당 최대 13분 30초간 **90초(+0~10초 지터) 간격**으로 OCI `VM.Standard.A1.Flex` (`2 OCPU / 12GB` ↔ `1 OCPU / 6GB` 교대) 생성을 자동 시도합니다.
 
 ## 안전장치
 - **비밀값 격리**: 모든 OCI 인증 정보·OCID·SSH 공개키·Slack 웹훅은 GitHub Encrypted Secrets에만 저장되며 코드와 로그에 출력되지 않습니다.
