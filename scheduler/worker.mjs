@@ -20,7 +20,8 @@ async function appJWT(app, now) {
 
 async function github(auth, path, payload) {
   const response = await fetch('https://api.github.com' + path, {
-    method: payload ? 'POST' : 'GET', redirect: 'error',
+    // Workers supports manual mode. All 3xx responses fail the ok check below.
+    method: payload ? 'POST' : 'GET', redirect: 'manual',
     headers: {
       'User-Agent': 'DHL0911-OCI-Clock', Accept: 'application/vnd.github+json',
       'Content-Type': 'application/json', Authorization: 'Bearer ' + auth,

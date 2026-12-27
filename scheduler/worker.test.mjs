@@ -85,3 +85,20 @@ test('a skipped backup or rejected event cannot suppress the next tick', async (
   const runs = [{ ...finished, event: 'schedule' }, { ...finished, conclusion: 'skipped' }];
   assert.equal(await fixture({ runs, step: 'skipped' }).run(), 'sent');
 });
+
+test('the scheduled handler uses Workers-compatible fetch and refuses redirects', async t => {
+  // Exercise the runtime adapter with a disposable test key and no network.
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const key = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const env = { GH_APP: JSON.stringify({ client: 'test', key }) };
+  const controller = { scheduledTime: Date.now(), noRetry() {} };
+  const mock = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://api.github.com' + root + '/installation');
+    assert.equal(options.redirect, 'manual');
+    assert.equal(options.method, 'GET');
+    return new Response(null, { status: 302, headers: { Location: 'https://example.invalid/' } });
+  });
+  await assert.rejects(worker.scheduled(controller, env), /GitHub HTTP 302/);
+  assert.equal(mock.mock.callCount(), 1);
+});
