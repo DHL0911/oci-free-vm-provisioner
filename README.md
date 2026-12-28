@@ -4,7 +4,7 @@ Cloudflare Workers Cron이 매시 10·25·40·55분(KST)에 GitHub Actions의 �
 
 수동 실행과 재실행은 허용하지 않습니다. GitHub 자체 예약과 전용 앱의 `oci-clock` 이벤트만 첫 실행에서 처리합니다. `main`에 푸시하면 단위 테스트만 자동 실행합니다.
 
-실행당 최대 13분 30초간 **80초(+0~10초 지터) 간격**으로 OCI `VM.Standard.A1.Flex` (`2 OCPU / 12GB` ↔ `1 OCPU / 6GB` 교대) 생성을 자동 시도합니다.
+실행당 최대 13분 30초간 **90초(+0~10초 지터) 간격**으로 OCI `VM.Standard.A1.Flex` (`2 OCPU / 12GB` ↔ `1 OCPU / 6GB` 교대) 생성을 자동 시도합니다.
 
 ## 자동 예약 운영
 - `scheduler/wrangler.jsonc`에 Cloudflare 예약을, `.github/workflows/oci-provision.yml`에 GitHub 예약과 전용 앱의 계정명·발신자 ID를 지정합니다.
