@@ -76,6 +76,6 @@ jobs:
           OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SPEC: "auto"
+          TARGET_SPEC: "2c12g"
           MAX_RUN_SECONDS: "810"
         run: python provision_once.py
