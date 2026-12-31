@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -24,6 +25,11 @@ MAX_FREE_OCPUS = 2.0
 MAX_FREE_MEMORY_GB = 12.0
 MAX_FREE_STORAGE_GB = 200
 BOOT_VOLUME_SIZE_GB = 50
+QUOTA_METRICS = {
+    "ocpus": ("compute", "standard-a1-core-count"),
+    "memory_in_gbs": ("compute", "standard-a1-memory-count"),
+    "storage_gb": ("block-storage", "total-storage-gb"),
+}
 CANDIDATES = (
     {"ocpus": 2.0, "memory_in_gbs": 12.0},
     {"ocpus": 1.0, "memory_in_gbs": 6.0},
@@ -264,6 +270,21 @@ def inspect_free_tier_state(
     return target, used_ocpus, used_mem, used_storage_gb
 
 
+def quota_available(limits_cli, tenancy_id: str, ad: str) -> dict[str, float]:
+    available = {}
+    for key, (service, metric) in QUOTA_METRICS.items():
+        data = limits_cli.get_resource_availability(
+            service, metric, tenancy_id, availability_domain=ad
+        ).data
+        value = getattr(data, "fractional_availability", None)
+        if value is None:
+            value = getattr(data, "available", None)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"incomplete_quota_metadata:{key}")
+        available[key] = max(0, value)
+    return available
+
+
 def _is_rate_limit(err: oci.exceptions.ServiceError) -> bool:
     return err.status == 429 or err.code == "TooManyRequests"
 
@@ -326,6 +347,7 @@ def run_loop(
     identity_cli,
     compute_cli,
     blockstorage_cli,
+    limits_cli,
     tenancy_id: str,
     region: str,
     ad: str,
@@ -373,6 +395,8 @@ def run_loop(
             target, used_ocpus, used_mem, used_storage_gb = inspect_free_tier_state(
                 compute_cli, blockstorage_cli, compartment_ids, ad_names
             )
+            if target is None:
+                available = quota_available(limits_cli, tenancy_id, ad)
         except oci.exceptions.ServiceError as err:
             log({"phase": "preflight_usage", "attempt": attempt + 1, "http_status": err.status, "code": err.code})
             if err.status in (401, 403):
@@ -390,7 +414,10 @@ def run_loop(
             time.sleep(sleep_seconds)
             continue
         except Exception as err:
-            log({"phase": "preflight_usage", "attempt": attempt + 1, "error": type(err).__name__, "detail": str(err)})
+            event = {"phase": "preflight_usage", "attempt": attempt + 1, "error": type(err).__name__}
+            if isinstance(err, ValueError) and str(err).startswith(("incomplete_usage_metadata:", "incomplete_quota_metadata:")):
+                event["detail"] = str(err)
+            log(event)
             sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
             if time.monotonic() + sleep_seconds >= deadline:
                 return 0
@@ -446,6 +473,22 @@ def run_loop(
             )
 
         shape_cfg = candidates[(run_number + attempt) % len(candidates)]
+        required = {**shape_cfg, "storage_gb": BOOT_VOLUME_SIZE_GB}
+        shortfalls = [key for key, value in required.items() if available[key] < value]
+        if shortfalls:
+            # A previous launch can still hold quota after disappearing from inventory.
+            sleep_seconds = BASE_INTERVAL_SECONDS + random.uniform(0, JITTER_MAX_SECONDS)
+            log({
+                "status": "quota_wait",
+                "quota_available": available,
+                "required": required,
+                "shortfalls": shortfalls,
+                "next_sleep_seconds": round(sleep_seconds, 1),
+            })
+            if time.monotonic() + sleep_seconds >= deadline:
+                return 0
+            time.sleep(sleep_seconds)
+            continue
         attempt += 1
         try:
             response = compute_cli.launch_instance(
@@ -481,6 +524,10 @@ def run_loop(
                 "attempt": attempt,
                 "shape": SHAPE,
                 "shape_config": shape_cfg,
+                "quota_available": available,
+                **({"quota_metrics": [
+                    metric for _, metric in QUOTA_METRICS.values() if metric in msg.lower()
+                ]} if err.code == "QuotaExceeded" else {}),
                 "remaining_free": {
                     "ocpus": remaining_ocpus,
                     "memory_in_gbs": remaining_mem,
@@ -581,11 +628,13 @@ def main() -> int:
         identity_cli = oci.identity.IdentityClient(cfg, retry_strategy=no_retry)
         compute_cli = oci.core.ComputeClient(cfg, retry_strategy=no_retry)
         blockstorage_cli = oci.core.BlockstorageClient(cfg, retry_strategy=no_retry)
+        limits_cli = oci.limits.LimitsClient(cfg, retry_strategy=no_retry, timeout=(5, 15))
 
         return run_loop(
             identity_cli=identity_cli,
             compute_cli=compute_cli,
             blockstorage_cli=blockstorage_cli,
+            limits_cli=limits_cli,
             tenancy_id=tenancy_id,
             region=region,
             ad=ad,

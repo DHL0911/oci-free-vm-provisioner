@@ -100,12 +100,25 @@ class FakeCompute:
         return make_resp(item)
 
 
+class FakeLimits:
+    def __init__(self, **overrides):
+        self.values = {
+            "standard-a1-core-count": 2, "standard-a1-memory-count": 12,
+            "total-storage-gb": 50, **overrides,
+        }
+
+    def get_resource_availability(self, service, metric, tenancy_id, availability_domain):
+        value = self.values[metric]
+        return make_resp(SimpleNamespace(available=value))
+
+
 class ProvisionOnceTests(unittest.TestCase):
-    def _run(self, identity, compute, bs, *, region="ap-osaka-1", max_run_seconds=10):
+    def _run(self, identity, compute, bs, *, region="ap-osaka-1", max_run_seconds=10, limits=None):
         return p.run_loop(
             identity_cli=identity,
             compute_cli=compute,
             blockstorage_cli=bs,
+            limits_cli=limits or FakeLimits(),
             tenancy_id="root",
             region=region,
             ad="AD-1",
@@ -114,6 +127,55 @@ class ProvisionOnceTests(unittest.TestCase):
             ssh_pub="ssh-ed25519 AAAA",
             max_run_seconds=max_run_seconds,
         )
+
+    def test_quota_shortfall_waits_despite_empty_inventory(self):
+        for key, (_, metric) in p.QUOTA_METRICS.items():
+            compute = FakeCompute()
+            with (
+                self.subTest(metric=metric),
+                patch.dict(os.environ, {"TARGET_SPEC": "2c12g"}),
+                patch.object(p, "log") as log,
+                patch.object(p, "finalize_stop") as stop,
+            ):
+                limits = FakeLimits(**{metric: 0})
+                self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage(), limits=limits), 0)
+                self.assertEqual(compute.launches, [])
+                stop.assert_not_called()
+                event = log.call_args.args[0]
+                self.assertEqual(event["status"], "quota_wait")
+                self.assertEqual(event["shortfalls"], [key])
+
+    def test_quota_recovers_then_launches_only_once(self):
+        limits = FakeLimits(**{"standard-a1-core-count": 0})
+        compute = FakeCompute(launch_results=[make_instance(p.TARGET_NAME)])
+        with (
+            patch.dict(os.environ, {"TARGET_SPEC": "2c12g"}),
+            patch.object(p.time, "sleep", side_effect=lambda _: limits.values.update(FakeLimits().values)) as sleep,
+            patch.object(p, "finalize_stop", return_value=0),
+        ):
+            self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage(), limits=limits, max_run_seconds=200), 0)
+            sleep.assert_called_once()
+            self.assertEqual(len(compute.launches), 1)
+            self.assertEqual(compute.launches[0].shape_config.ocpus, 2)
+            self.assertEqual(compute.launches[0].shape_config.memory_in_gbs, 12)
+            self.assertEqual(compute.launches[0].source_details.boot_volume_size_in_gbs, 50)
+
+    def test_quota_error_logs_only_known_metric_names(self):
+        error = service_error(400, "QuotaExceeded", "standard-a1-memory-count private-identifier")
+        compute = FakeCompute(launch_results=[error])
+        with patch.object(p, "log") as log:
+            self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage()), 0)
+            event = log.call_args.args[0]
+            self.assertEqual(event["quota_metrics"], ["standard-a1-memory-count"])
+            self.assertEqual(event["quota_available"]["storage_gb"], 50)
+            self.assertEqual(event["remaining_free"]["storage_gb"], 200)
+            self.assertNotIn("private-identifier", str(event))
+
+    def test_unknown_quota_holds_launch(self):
+        compute = FakeCompute()
+        limits = FakeLimits(**{"total-storage-gb": None})
+        self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage(), limits=limits), 0)
+        self.assertEqual(compute.launches, [])
 
     def test_subcompartment_error_holds_launch_fail_closed(self):
         identity = FakeIdentity(comp_error=service_error(500, "InternalError", "subcomp failure"))
