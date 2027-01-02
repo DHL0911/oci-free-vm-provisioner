@@ -128,6 +128,27 @@ class ProvisionOnceTests(unittest.TestCase):
             max_run_seconds=max_run_seconds,
         )
 
+    def test_launch_retry_interval_and_rate_limit_cooldown(self):
+        capacity_error = service_error(500, "InternalError", "Out of host capacity")
+        rate_limit = service_error(429, "TooManyRequests", "rate limited")
+        compute = FakeCompute(launch_results=[capacity_error, rate_limit, rate_limit, capacity_error])
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch.object(p.random, "uniform", return_value=5.0),
+            patch.object(p.time, "monotonic", side_effect=lambda: elapsed),
+            patch.object(p.time, "sleep", side_effect=advance) as sleep,
+            patch.object(p, "log"),
+        ):
+            self.assertEqual(self._run(FakeIdentity(), compute, FakeBlockStorage(), max_run_seconds=740), 0)
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [100.0, 180.0, 360.0])
+        self.assertEqual(len(compute.launches), 4)
+
     def test_quota_shortfall_waits_despite_empty_inventory(self):
         for key, (_, metric) in p.QUOTA_METRICS.items():
             compute = FakeCompute()
